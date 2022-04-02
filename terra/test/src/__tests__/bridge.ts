@@ -1,0 +1,391 @@
+import { Bech32, toHex } from "@cosmjs/encoding";
+import { zeroPad } from "ethers/lib/utils.js";
+import { describe, expect, jest, test } from "@jest/globals";
+import fs from "fs";
+import { makeProviderAndWallet, transactWithoutMemo } from "../helpers/client";
+import { storeCode, deploy } from "../instantiate";
+import {
+  Int,
+  LCDClient,
+  MsgExecuteContract,
+  Wallet,
+} from "@terra-money/terra.js";
+import {
+  makeGovernanceVaaPayload,
+  makeTransferVaaPayload,
+  signAndEncodeVaa,
+  TEST_SIGNER_PKS,
+} from "../helpers/vaa";
+
+const abi = require("web3-eth-abi");
+
+jest.setTimeout(60000);
+
+const GOVERNANCE_CHAIN = 1;
+const GOVERNANCE_ADDRESS =
+  "0000000000000000000000000000000000000000000000000000000000000004";
+const FOREIGN_CHAIN = 1;
+const FOREIGN_TOKEN_BRIDGE =
+  "000000000000000000000000000000000000000000000000000000000000ffff";
+const GUARDIAN_SET_INDEX = 0;
+const CONSISTENCY_LEVEL = 0;
+
+const LOCAL_TERRA_CONTRACTS = "localterra_contracts.json";
+
+const WASM_WORMHOLE = "../artifacts/wormhole.wasm";
+const WASM_WRAPPED_ASSET = "../artifacts/cw20_wrapped.wasm";
+const WASM_TOKEN_BRIDGE = "../artifacts/token_bridge_terra.wasm";
+const WASM_MOCK_BRIDGE_INTEGRATION =
+  "../artifacts/mock_bridge_integration.wasm";
+
+// global map of contract addresses for all tests
+const contracts = new Map<string, string>();
+let alreadyRegistered = false;
+
+/*
+    Mirror ethereum/test/bridge.js
+
+    > should be initialized with the correct signers and values
+    > should register a foreign bridge implementation correctly
+    > should accept a valid upgrade
+    > bridged tokens should only be mint- and burn-able by owner (??)
+    > should attest a token correctly
+    > should correctly deploy a wrapped asset for a token attestation
+    > should correctly update a wrapped asset for a token attestation
+    > should deposit and log transfers correctly
+    > should deposit and log fee token transfers correctly
+    > should transfer out locked assets for a valid transfer vm
+    > should deposit and log transfer with payload correctly
+    > should transfer out locked assets for a valid transfer with payload vm
+    > should mint bridged assets wrappers on transfer from another chain and handle fees correctly
+    > should handle additional data on token bridge transfer with payload in single transaction when feeRecipient == transferRecipient
+    > should not allow a redemption from msg.sender other than 'to' on token bridge transfer with payload
+    > should allow a redemption from msg.sender == 'to' on token bridge transfer with payload and check that sender recieves fee
+    > should burn bridged assets wrappers on transfer to another chain
+    > should handle ETH deposits correctly (uusd)
+    > should handle ETH withdrawals and fees correctly (uusd)
+    > should handle ETH deposits with payload correctly (uusd)
+    > should handle ETH withdrawals with payload correctly (uusd)
+    > should revert on transfer out of a total of > max(uint64) tokens
+    
+*/
+
+describe("Bridge Tests", () => {
+  test("Deploy Contracts", (done) => {
+    (async () => {
+      try {
+        if (fs.existsSync(LOCAL_TERRA_CONTRACTS)) {
+          const cached = JSON.parse(
+            fs.readFileSync(LOCAL_TERRA_CONTRACTS, "utf8")
+          );
+          console.log("cached contract addresses", cached);
+
+          contracts.set("wormhole", cached.wormhole);
+          contracts.set("tokenBridge", cached.tokenBridge);
+          contracts.set("mockBridgeIntegration", cached.mockBridgeIntegration);
+
+          alreadyRegistered = true;
+        } else {
+          const [client, wallet] = await makeProviderAndWallet();
+
+          const governanceAddress = Buffer.from(
+            GOVERNANCE_ADDRESS,
+            "hex"
+          ).toString("base64");
+
+          // wormhole
+          const wormhole = await deploy(client, wallet, WASM_WORMHOLE, {
+            gov_chain: GOVERNANCE_CHAIN,
+            gov_address: governanceAddress,
+            guardian_set_expirity: 86400,
+            initial_guardian_set: {
+              addresses: [
+                {
+                  bytes: Buffer.from(
+                    "beFA429d57cD18b7F8A4d91A2da9AB4AF05d0FBe",
+                    "hex"
+                  ).toString("base64"),
+                },
+              ],
+              expiration_time: 0,
+            },
+          });
+
+          // token bridge
+          const wrappedAssetCodeId = await storeCode(
+            client,
+            wallet,
+            WASM_WRAPPED_ASSET
+          );
+          const tokenBridge = await deploy(client, wallet, WASM_TOKEN_BRIDGE, {
+            gov_chain: GOVERNANCE_CHAIN,
+            gov_address: governanceAddress,
+            wormhole_contract: wormhole,
+            wrapped_asset_code_id: wrappedAssetCodeId,
+          });
+
+          // mock bridge integration
+          const mockBridgeIntegration = await deploy(
+            client,
+            wallet,
+            WASM_MOCK_BRIDGE_INTEGRATION,
+            {
+              wormhole_contract: wormhole,
+              token_bridge_contract: tokenBridge,
+            }
+          );
+          contracts.set("wormhole", wormhole);
+          contracts.set("tokenBridge", tokenBridge);
+          contracts.set("mockBridgeIntegration", mockBridgeIntegration);
+
+          // write to file
+          const obj = {
+            wormhole: wormhole,
+            tokenBridge: tokenBridge,
+            mockBridgeIntegration: mockBridgeIntegration,
+          };
+          fs.writeFileSync(LOCAL_TERRA_CONTRACTS, JSON.stringify(obj));
+        }
+        done();
+      } catch (e) {
+        console.error(e);
+        done("Failed to Deploy Contracts");
+      }
+    })();
+  });
+  test("Register a Foreign Bridge Implementation", (done) => {
+    (async () => {
+      try {
+        if (!alreadyRegistered) {
+          const [client, wallet] = await makeProviderAndWallet();
+
+          const vaaPayload = makeGovernanceVaaPayload(
+            GOVERNANCE_CHAIN,
+            FOREIGN_CHAIN,
+            FOREIGN_TOKEN_BRIDGE
+          );
+          console.info("vaaPayload", vaaPayload);
+
+          const timestamp = 1;
+          const nonce = 1;
+          const sequence = 0;
+
+          const signedVaa = signAndEncodeVaa(
+            timestamp,
+            nonce,
+            GOVERNANCE_CHAIN,
+            GOVERNANCE_ADDRESS,
+            sequence,
+            vaaPayload,
+            TEST_SIGNER_PKS,
+            GUARDIAN_SET_INDEX,
+            CONSISTENCY_LEVEL
+          );
+          console.info("signedVaa", signedVaa);
+
+          const tokenBridge = contracts.get("tokenBridge")!;
+          const submitVaa = new MsgExecuteContract(
+            wallet.key.accAddress,
+            tokenBridge,
+            {
+              submit_vaa: {
+                data: Buffer.from(signedVaa, "hex").toString("base64"),
+              },
+            }
+          );
+
+          const receipt = await transactWithoutMemo(client, wallet, [
+            submitVaa,
+          ]);
+          console.info("receipt txHash", receipt.txhash);
+        }
+        done();
+      } catch (e) {
+        console.error(e);
+        done("Failed to Register a Foreign Bridge Implementation");
+      }
+    })();
+  });
+  test("Initiate Transfer With Payload (native denom)", (done) => {
+    (async () => {
+      try {
+        const [client, wallet] = await makeProviderAndWallet();
+
+        const tokenBridge = contracts.get("tokenBridge")!;
+
+        // transfer uusd
+        const denom = "uusd";
+        const recipientAddress =
+          "0000000000000000000000004206942069420694206942069420694206942069";
+        const amount = "100000000"; // one benjamin
+        const relayerFee = "1000000"; // one dolla
+        const myPayload = "ABC";
+
+        const walletAddress = wallet.key.accAddress;
+
+        // need to deposit before initiating transfer
+        const deposit = new MsgExecuteContract(
+          wallet.key.accAddress,
+          tokenBridge,
+          {
+            deposit_tokens: {},
+          },
+          { [denom]: amount }
+        );
+
+        const initiateTransferWithPayload = new MsgExecuteContract(
+          walletAddress,
+          tokenBridge as string,
+          {
+            initiate_transfer_with_payload: {
+              asset: {
+                amount,
+                info: {
+                  native_token: {
+                    denom,
+                  },
+                },
+              },
+              recipient_chain: 2,
+              recipient: Buffer.from(recipientAddress, "hex").toString(
+                "base64"
+              ),
+              fee: relayerFee,
+              payload: Buffer.from(myPayload, "hex").toString("base64"),
+              nonce: 69,
+            },
+          }
+        );
+
+        // check balances
+        let balanceBefore = new Int(0);
+        {
+          const [balance] = await client.bank.balance(tokenBridge);
+          const coin = balance.get(denom);
+          if (coin !== undefined) {
+            balanceBefore = new Int(coin.amount);
+          }
+        }
+
+        // execute outbound transfer with payload
+        const receipt = await transactWithoutMemo(client, wallet, [
+          deposit,
+          initiateTransferWithPayload,
+        ]);
+        console.info("receipt txHash", receipt.txhash);
+
+        let balanceAfter: Int;
+        {
+          const [balance] = await client.bank.balance(tokenBridge);
+          const coin = balance.get(denom);
+          expect(!coin).toBeFalsy();
+
+          balanceAfter = new Int(coin!.amount);
+        }
+        expect(
+          balanceBefore.add(new Int(amount)).eq(balanceAfter)
+        ).toBeTruthy();
+
+        done();
+      } catch (e) {
+        console.error(e);
+        done("Failed to Initiate Transfer With Payload (native denom)");
+      }
+    })();
+  });
+  test("Complete Transfer With Payload (native denom)", (done) => {
+    (async () => {
+      try {
+        const [client, wallet] = await makeProviderAndWallet();
+
+        const tokenBridge = contracts.get("tokenBridge")!;
+        const mockBridgeIntegration = contracts.get("mockBridgeIntegration")!;
+
+        const denom = "uusd";
+        const amount = "100000000"; // one benjamin
+        const relayerFee = "1000000"; // one dolla
+
+        //const expectedAmount = new Int(amount).sub(new Int(relayerFee));
+        const expectedAmount = new Int(amount);
+
+        const walletAddress = wallet.key.accAddress;
+
+        // check balances
+        let balanceBefore = new Int(0);
+        {
+          const [balance] = await client.bank.balance(mockBridgeIntegration);
+          const coin = balance.get(denom);
+          if (coin !== undefined) {
+            balanceBefore = new Int(coin.amount);
+          }
+        }
+
+        const encodedTo = nativeToHex(mockBridgeIntegration);
+        console.log("encodedTo", encodedTo);
+        const ustAddress =
+          "0100000000000000000000000000000000000000000000000000000075757364";
+
+        const vaaPayload = makeTransferVaaPayload(
+          3,
+          amount,
+          ustAddress,
+          encodedTo,
+          3,
+          relayerFee,
+          "ABC"
+        );
+        console.info("vaaPayload", vaaPayload);
+
+        const timestamp = 1;
+        const nonce = 1;
+        const sequence = 2;
+
+        const signedVaa = signAndEncodeVaa(
+          timestamp,
+          nonce,
+          FOREIGN_CHAIN,
+          FOREIGN_TOKEN_BRIDGE,
+          sequence,
+          vaaPayload,
+          TEST_SIGNER_PKS,
+          GUARDIAN_SET_INDEX,
+          CONSISTENCY_LEVEL
+        );
+        console.info("signedVaa", signedVaa);
+
+        const submitVaa = new MsgExecuteContract(walletAddress, mockBridgeIntegration, {
+          complete_transfer_with_payload: {
+            data: Buffer.from(signedVaa, "hex").toString("base64"),
+          },
+        });
+
+        // execute inbound transfer with signed vaa
+        const receipt = await transactWithoutMemo(client, wallet, [submitVaa]);
+        console.info("receipt txHash", receipt.txhash);
+
+        let balanceAfter: Int;
+        {
+          const [balance] = await client.bank.balance(mockBridgeIntegration);
+          const coin = balance.get(denom);
+          expect(!coin).toBeFalsy();
+
+          balanceAfter = new Int(coin!.amount);
+          }
+          console.info(balanceBefore, balanceAfter);
+        expect(
+          //balanceBefore.add(new Int(expectedAmount)).eq(balanceAfter)
+          balanceBefore.add(expectedAmount).eq(balanceAfter)
+        ).toBeTruthy();
+
+        done();
+      } catch (e) {
+        console.error(e);
+        done("Failed to Complete Transfer With Payload (native denom)");
+      }
+    })();
+  });
+});
+
+function nativeToHex(address: string) {
+  return toHex(zeroPad(Bech32.decode(address).data, 32));
+}
