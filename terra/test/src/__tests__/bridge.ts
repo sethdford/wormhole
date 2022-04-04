@@ -74,78 +74,57 @@ describe("Bridge Tests", () => {
   test("Deploy Contracts", (done) => {
     (async () => {
       try {
-        if (fs.existsSync(LOCAL_TERRA_CONTRACTS)) {
-          const cached = JSON.parse(
-            fs.readFileSync(LOCAL_TERRA_CONTRACTS, "utf8")
-          );
-          console.log("cached contract addresses", cached);
+        const [client, wallet] = await makeProviderAndWallet();
 
-          contracts.set("wormhole", cached.wormhole);
-          contracts.set("tokenBridge", cached.tokenBridge);
-          contracts.set("mockBridgeIntegration", cached.mockBridgeIntegration);
+        const governanceAddress = Buffer.from(
+          GOVERNANCE_ADDRESS,
+          "hex"
+        ).toString("base64");
 
-          alreadyRegistered = true;
-        } else {
-          const [client, wallet] = await makeProviderAndWallet();
+        // wormhole
+        const wormhole = await deploy(client, wallet, WASM_WORMHOLE, {
+          gov_chain: GOVERNANCE_CHAIN,
+          gov_address: governanceAddress,
+          guardian_set_expirity: 86400,
+          initial_guardian_set: {
+            addresses: [
+              {
+                bytes: Buffer.from(
+                  "beFA429d57cD18b7F8A4d91A2da9AB4AF05d0FBe",
+                  "hex"
+                ).toString("base64"),
+              },
+            ],
+            expiration_time: 0,
+          },
+        });
 
-          const governanceAddress = Buffer.from(
-            GOVERNANCE_ADDRESS,
-            "hex"
-          ).toString("base64");
+        // token bridge
+        const wrappedAssetCodeId = await storeCode(
+          client,
+          wallet,
+          WASM_WRAPPED_ASSET
+        );
+        const tokenBridge = await deploy(client, wallet, WASM_TOKEN_BRIDGE, {
+          gov_chain: GOVERNANCE_CHAIN,
+          gov_address: governanceAddress,
+          wormhole_contract: wormhole,
+          wrapped_asset_code_id: wrappedAssetCodeId,
+        });
 
-          // wormhole
-          const wormhole = await deploy(client, wallet, WASM_WORMHOLE, {
-            gov_chain: GOVERNANCE_CHAIN,
-            gov_address: governanceAddress,
-            guardian_set_expirity: 86400,
-            initial_guardian_set: {
-              addresses: [
-                {
-                  bytes: Buffer.from(
-                    "beFA429d57cD18b7F8A4d91A2da9AB4AF05d0FBe",
-                    "hex"
-                  ).toString("base64"),
-                },
-              ],
-              expiration_time: 0,
-            },
-          });
-
-          // token bridge
-          const wrappedAssetCodeId = await storeCode(
-            client,
-            wallet,
-            WASM_WRAPPED_ASSET
-          );
-          const tokenBridge = await deploy(client, wallet, WASM_TOKEN_BRIDGE, {
-            gov_chain: GOVERNANCE_CHAIN,
-            gov_address: governanceAddress,
+        // mock bridge integration
+        const mockBridgeIntegration = await deploy(
+          client,
+          wallet,
+          WASM_MOCK_BRIDGE_INTEGRATION,
+          {
             wormhole_contract: wormhole,
-            wrapped_asset_code_id: wrappedAssetCodeId,
-          });
-
-          // mock bridge integration
-          const mockBridgeIntegration = await deploy(
-            client,
-            wallet,
-            WASM_MOCK_BRIDGE_INTEGRATION,
-            {
-              wormhole_contract: wormhole,
-              token_bridge_contract: tokenBridge,
-            }
-          );
-          contracts.set("wormhole", wormhole);
-          contracts.set("tokenBridge", tokenBridge);
-          contracts.set("mockBridgeIntegration", mockBridgeIntegration);
-
-          // write to file
-          const obj = {
-            wormhole: wormhole,
-            tokenBridge: tokenBridge,
-            mockBridgeIntegration: mockBridgeIntegration,
-          };
-          fs.writeFileSync(LOCAL_TERRA_CONTRACTS, JSON.stringify(obj));
-        }
+            token_bridge_contract: tokenBridge,
+          }
+        );
+        contracts.set("wormhole", wormhole);
+        contracts.set("tokenBridge", tokenBridge);
+        contracts.set("mockBridgeIntegration", mockBridgeIntegration);
         done();
       } catch (e) {
         console.error(e);
@@ -156,49 +135,45 @@ describe("Bridge Tests", () => {
   test("Register a Foreign Bridge Implementation", (done) => {
     (async () => {
       try {
-        if (!alreadyRegistered) {
-          const [client, wallet] = await makeProviderAndWallet();
+        const [client, wallet] = await makeProviderAndWallet();
 
-          const vaaPayload = makeGovernanceVaaPayload(
-            GOVERNANCE_CHAIN,
-            FOREIGN_CHAIN,
-            FOREIGN_TOKEN_BRIDGE
-          );
-          console.info("vaaPayload", vaaPayload);
+        const vaaPayload = makeGovernanceVaaPayload(
+          GOVERNANCE_CHAIN,
+          FOREIGN_CHAIN,
+          FOREIGN_TOKEN_BRIDGE
+        );
+        console.info("vaaPayload", vaaPayload);
 
-          const timestamp = 1;
-          const nonce = 1;
-          const sequence = 0;
+        const timestamp = 1;
+        const nonce = 1;
+        const sequence = 0;
 
-          const signedVaa = signAndEncodeVaa(
-            timestamp,
-            nonce,
-            GOVERNANCE_CHAIN,
-            GOVERNANCE_ADDRESS,
-            sequence,
-            vaaPayload,
-            TEST_SIGNER_PKS,
-            GUARDIAN_SET_INDEX,
-            CONSISTENCY_LEVEL
-          );
-          console.info("signedVaa", signedVaa);
+        const signedVaa = signAndEncodeVaa(
+          timestamp,
+          nonce,
+          GOVERNANCE_CHAIN,
+          GOVERNANCE_ADDRESS,
+          sequence,
+          vaaPayload,
+          TEST_SIGNER_PKS,
+          GUARDIAN_SET_INDEX,
+          CONSISTENCY_LEVEL
+        );
+        console.info("signedVaa", signedVaa);
 
-          const tokenBridge = contracts.get("tokenBridge")!;
-          const submitVaa = new MsgExecuteContract(
-            wallet.key.accAddress,
-            tokenBridge,
-            {
-              submit_vaa: {
-                data: Buffer.from(signedVaa, "hex").toString("base64"),
-              },
-            }
-          );
+        const tokenBridge = contracts.get("tokenBridge")!;
+        const submitVaa = new MsgExecuteContract(
+          wallet.key.accAddress,
+          tokenBridge,
+          {
+            submit_vaa: {
+              data: Buffer.from(signedVaa, "hex").toString("base64"),
+            },
+          }
+        );
 
-          const receipt = await transactWithoutMemo(client, wallet, [
-            submitVaa,
-          ]);
-          console.info("receipt txHash", receipt.txhash);
-        }
+        const receipt = await transactWithoutMemo(client, wallet, [submitVaa]);
+        console.info("receipt txHash", receipt.txhash);
         done();
       } catch (e) {
         console.error(e);
@@ -353,11 +328,15 @@ describe("Bridge Tests", () => {
         );
         console.info("signedVaa", signedVaa);
 
-        const submitVaa = new MsgExecuteContract(walletAddress, mockBridgeIntegration, {
-          complete_transfer_with_payload: {
-            data: Buffer.from(signedVaa, "hex").toString("base64"),
-          },
-        });
+        const submitVaa = new MsgExecuteContract(
+          walletAddress,
+          mockBridgeIntegration,
+          {
+            complete_transfer_with_payload: {
+              data: Buffer.from(signedVaa, "hex").toString("base64"),
+            },
+          }
+        );
 
         // execute inbound transfer with signed vaa
         const receipt = await transactWithoutMemo(client, wallet, [submitVaa]);
@@ -370,8 +349,8 @@ describe("Bridge Tests", () => {
           expect(!coin).toBeFalsy();
 
           balanceAfter = new Int(coin!.amount);
-          }
-          console.info(balanceBefore, balanceAfter);
+        }
+        console.info(balanceBefore, balanceAfter);
         expect(
           //balanceBefore.add(new Int(expectedAmount)).eq(balanceAfter)
           balanceBefore.add(expectedAmount).eq(balanceAfter)
