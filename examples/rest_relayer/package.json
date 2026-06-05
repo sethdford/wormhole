@@ -37,12 +37,12 @@
     "@solana/spl-token": "^0.1.8",
     "@solana/web3.js": "^1.24.0",
     "@terra-money/terra.js": "^2.0.14",
-    "@terra-money/wallet-provider": "^2.2.0",
+    "@terra-money/wallet-provider": "^4.0.1",
     "bech32": "^2.0.0",
     "cors": "^2.8.5",
     "express": "^4.17.1",
     "js-base64": "^3.6.1",
-    "protobufjs": "^6.11.2",
+    "protobufjs": "^7.5.8",
     "rxjs": "^7.3.0"
   }
 }
