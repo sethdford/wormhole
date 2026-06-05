@@ -12,8 +12,8 @@
     "@poanet/solidity-flattener": "^3.0.6",
     "@truffle/hdwallet-provider": "^1.7.0",
     "chai": "^4.2.0",
-    "mocha": "^8.2.1",
-    "truffle": "5.3.14",
+    "mocha": "^11.7.6",
+    "truffle": "5.11.5",
     "truffle-assertions": "^0.9.2",
     "truffle-plugin-verify": "^0.5.11"
   },
